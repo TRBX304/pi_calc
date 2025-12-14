@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>クラスタPCシミュレータ (モンテカルロ法)</title>
+    <link rel="stylesheet" href="style.css">
+    <style>
+        .mode-selector {
+            margin: 15px 0;
+            padding: 15px;
+            background: #e8f4f8;
+            border-radius: 5px;
+        }
+        .mode-selector label {
+            display: inline-block;
+            margin-right: 20px;
+            cursor: pointer;
+        }
+        .mode-selector input[type="radio"] {
+            margin-right: 5px;
+        }
+        #iteration-info {
+            margin-top: 10px;
+            font-weight: bold;
+            color: #0056b3;
+        }
+        .results-table {
+            width: 100%;
+            margin-top: 15px;
+            border-collapse: collapse;
+        }
+        .results-table th,
+        .results-table td {
+            padding: 8px;
+            border: 1px solid #ddd;
+            text-align: center;
+        }
+        .results-table th {
+            background-color: #0056b3;
+            color: white;
+        }
+        .results-table tr:nth-child(even) {
+            background-color: #f9f9f9;
+        }
+    </style>
+</head>
+<body>
+    <h1>モンテカルロ法による円周率計算シミュレータ</h1>
+
+    <div id="controls">
+        <div class="mode-selector">
+            <label>
+                <input type="radio" name="mode" value="single" checked onchange="updateMode()">
+                通常モード（1回実行）
+            </label>
+            <label>
+                <input type="radio" name="mode" value="average" onchange="updateMode()">
+                平均モード（10回実行して平均）
+            </label>
+        </div>
+
+        <label for="total-iterations">総試行回数 (N):</label>
+        <input type="number" id="total-iterations" value="10000000" min="1000" step="100000" required>
+
+        <label for="num-processes">プロセス数 (P):</label>
+        <input type="number" id="num-processes" value="4" min="1" max="32" required>
+
+        <button onclick="startSimulation()" id="start-button">計算開始</button>
+    </div>
+
+    <div id="results">
+        <h2>計算結果</h2>
+        <p>状態: <span id="status">待機中...</span></p>
+        <div id="iteration-info" style="display:none;"></div>
+        <p>計算時間: <span id="duration">-</span> 秒</p>
+        <p>近似円周率 (π): <span id="pi-estimate">-</span></p>
+        <p>理論値との誤差: <span id="error">-</span></p>
+
+        <div id="average-results" style="display:none;">
+            <h3>各回の計測結果</h3>
+            <table class="results-table">
+                <thead>
+                    <tr>
+                        <th>回数</th>
+                        <th>計算時間（秒）</th>
+                        <th>近似π</th>
+                        <th>誤差</th>
+                    </tr>
+                </thead>
+                <tbody id="results-tbody"></tbody>
+            </table>
+        </div>
+    </div>
+
+    <script>
+        const PI_THEORETICAL = Math.PI;
+        let workers = [];
+        let pointsInCircle = 0;
+        let totalIterations = 0;
+        let startTime = 0;
+        let currentMode = 'single';
+        
+        // 平均モード用の変数
+        let currentIteration = 0;
+        let totalRuns = 10;
+        let runResults = [];
+
+        function updateMode() {
+            const mode = document.querySelector('input[name="mode"]:checked').value;
+            currentMode = mode;
+            
+            // 結果をリセット
+            document.getElementById('average-results').style.display = 'none';
+            document.getElementById('iteration-info').style.display = 'none';
+            document.getElementById('results-tbody').innerHTML = '';
+        }
+
+        /**
+         * シミュレーションを開始
+         */
+        function startSimulation() {
+            if (currentMode === 'single') {
+                runSingleSimulation();
+            } else {
+                runAverageSimulation();
+            }
+        }
+
+        /**
+         * 平均モード: 10回実行
+         */
+        function runAverageSimulation() {
+            currentIteration = 0;
+            runResults = [];
+            document.getElementById('average-results').style.display = 'block';
+            document.getElementById('iteration-info').style.display = 'block';
+            document.getElementById('results-tbody').innerHTML = '';
+            document.getElementById('start-button').disabled = true;
+            
+            executeNextRun();
+        }
+
+        /**
+         * 次の計測を実行
+         */
+        function executeNextRun() {
+            if (currentIteration >= totalRuns) {
+                // 全て完了: 平均を計算
+                calculateAverage();
+                return;
+            }
+
+            currentIteration++;
+            document.getElementById('iteration-info').textContent = 
+                `計測中... ${currentIteration} / ${totalRuns} 回目`;
+
+            // 1回の計測を実行
+            runSingleSimulation(true);
+        }
+
+        /**
+         * 単一の計測を実行
+         */
+        function runSingleSimulation(isAverageMode = false) {
+            // 状態リセット
+            workers.forEach(w => w.terminate());
+            workers = [];
+            pointsInCircle = 0;
+            totalIterations = 0;
+            startTime = performance.now();
+
+            const N = parseInt(document.getElementById('total-iterations').value);
+            const P = parseInt(document.getElementById('num-processes').value);
+
+            if (isNaN(N) || N <= 0 || isNaN(P) || P <= 0) {
+                alert("試行回数とプロセス数を正しく入力してください。");
+                return;
+            }
+
+            totalIterations = N;
+            
+            if (!isAverageMode) {
+                document.getElementById('pi-estimate').textContent = '-';
+                document.getElementById('duration').textContent = '-';
+                document.getElementById('error').textContent = '-';
+            }
+
+            // 実際に起動するワーカー数を事前に決定
+            const actualWorkerCount = Math.min(P, N);
+            const iterationsPerWorker = Math.floor(N / actualWorkerCount);
+            const remainder = N % actualWorkerCount;
+
+            let workersCompleted = 0;
+
+            if (!isAverageMode) {
+                document.getElementById('status').textContent = 
+                    `計算中... ${actualWorkerCount}個のプロセスを起動します。`;
+            }
+
+            // ワーカーを起動
+            for (let i = 0; i < actualWorkerCount; i++) {
+                const iterations = iterationsPerWorker + (i < remainder ? 1 : 0);
+                
+                const worker = new Worker('worker.js');
+
+                worker.onmessage = (event) => {
+                    pointsInCircle += event.data;
+                    workersCompleted++;
+
+                    if (!isAverageMode) {
+                        document.getElementById('status').textContent = 
+                            `計算中... (${workersCompleted} / ${actualWorkerCount} プロセス完了)`;
+                    }
+
+                    if (workersCompleted === actualWorkerCount) {
+                        calculateFinalResult(isAverageMode);
+                    }
+                };
+
+                worker.postMessage(iterations);
+                workers.push(worker);
+            }
+        }
+
+        /**
+         * 最終結果を計算し、画面に表示する
+         */
+        function calculateFinalResult(isAverageMode = false) {
+            const endTime = performance.now();
+            const duration = (endTime - startTime) / 1000; // 秒単位
+
+            const piEstimate = 4 * (pointsInCircle / totalIterations);
+            const error = Math.abs(piEstimate - PI_THEORETICAL);
+
+            if (isAverageMode) {
+                // 平均モード: 結果を保存
+                runResults.push({
+                    iteration: currentIteration,
+                    duration: duration,
+                    piEstimate: piEstimate,
+                    error: error
+                });
+
+                // テーブルに追加
+                const tbody = document.getElementById('results-tbody');
+                const row = tbody.insertRow();
+                row.insertCell(0).textContent = currentIteration;
+                row.insertCell(1).textContent = duration.toFixed(3);
+                row.insertCell(2).textContent = piEstimate.toFixed(10);
+                row.insertCell(3).textContent = error.toExponential(4);
+
+                // ワーカーを終了
+                workers.forEach(w => w.terminate());
+                workers = [];
+
+                // 次の計測へ
+                setTimeout(() => executeNextRun(), 100);
+            } else {
+                // 通常モード: 結果を表示
+                document.getElementById('status').textContent = `完了`;
+                document.getElementById('duration').textContent = duration.toFixed(3);
+                document.getElementById('pi-estimate').textContent = piEstimate.toFixed(10);
+                document.getElementById('error').textContent = error.toExponential(4);
+
+                console.log(`π近似値: ${piEstimate}`);
+                console.log(`計算時間: ${duration}秒`);
+                
+                // ワーカーを終了
+                workers.forEach(w => w.terminate());
+                workers = [];
+            }
+        }
+
+        /**
+         * 平均を計算して表示
+         */
+        function calculateAverage() {
+            const avgDuration = runResults.reduce((sum, r) => sum + r.duration, 0) / totalRuns;
+            const avgPi = runResults.reduce((sum, r) => sum + r.piEstimate, 0) / totalRuns;
+            const avgError = runResults.reduce((sum, r) => sum + r.error, 0) / totalRuns;
+
+            // 標準偏差も計算
+            const stdDuration = Math.sqrt(
+                runResults.reduce((sum, r) => sum + Math.pow(r.duration - avgDuration, 2), 0) / totalRuns
+            );
+
+            document.getElementById('status').textContent = `完了（10回平均）`;
+            document.getElementById('iteration-info').textContent = 
+                `平均計算完了！ 標準偏差: ${stdDuration.toFixed(4)}秒`;
+            document.getElementById('duration').textContent = 
+                `${avgDuration.toFixed(3)} (±${stdDuration.toFixed(3)})`;
+            document.getElementById('pi-estimate').textContent = avgPi.toFixed(10);
+            document.getElementById('error').textContent = avgError.toExponential(4);
+
+            // 平均行を追加
+            const tbody = document.getElementById('results-tbody');
+            const avgRow = tbody.insertRow();
+            avgRow.style.fontWeight = 'bold';
+            avgRow.style.backgroundColor = '#d4edda';
+            avgRow.insertCell(0).textContent = '平均';
+            avgRow.insertCell(1).textContent = `${avgDuration.toFixed(3)} (±${stdDuration.toFixed(3)})`;
+            avgRow.insertCell(2).textContent = avgPi.toFixed(10);
+            avgRow.insertCell(3).textContent = avgError.toExponential(4);
+
+            document.getElementById('start-button').disabled = false;
+
+            console.log(`平均計算時間: ${avgDuration}秒 (±${stdDuration})`);
+            console.log(`平均π近似値: ${avgPi}`);
+        }
+    </script>
+</body>
+</html>
